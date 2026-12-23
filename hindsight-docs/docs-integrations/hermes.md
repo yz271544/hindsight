@@ -247,7 +247,7 @@ Some keys also accept an older name: `apiKey` for `api_key`, `budget` for `recal
 | Key | Default | Description |
 |-----|---------|-------------|
 | `bank_id` | `hermes` | Memory bank name (static fallback used when `bank_id_template` is unset or resolves empty) |
-| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{project}`, `{platform}`, `{user}`, `{session}`, `{chat}` (the chat id), `{thread}` (the thread or topic id). `{project}` is the name of the git repository Hermes runs in; every worktree of a repository resolves to the same name, and it is empty outside a repository or for one rooted at your home directory. Example: `hermes-{profile}` isolates memory per active Hermes profile, `{project}` gives each repository its own bank. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
+| `bank_id_template` | — | Optional template to derive the bank name dynamically. Placeholders: `{profile}`, `{workspace}`, `{project}`, `{platform}`, `{user}`, `{session}`, `{chat}` (the chat id), `{thread}` (the thread or topic id), `{conversation}` (the stable gateway conversation, with a transcript ID fallback). `{project}` is the name of the git repository Hermes runs in; every worktree of a repository resolves to the same name, and it is empty outside a repository or for one rooted at your home directory. Example: `hermes-{profile}` isolates memory per active Hermes profile, `{project}` gives each repository its own bank. Empty placeholders collapse cleanly (e.g. `hermes-{user}` with no user becomes `hermes`). |
 | `mirror_to_own_bank` | `false` | Also write to `bank_id` when the template resolves to a different bank, so a profile keeps its own memory while working in project banks. |
 | `additional_banks` | — | Extra banks to write to and recall from, in priority order. |
 | `recall_additional_banks` | — | Extra banks to recall from but never write to, searched after the write banks. Alias `recallAdditionalBanks`, the name the Claude Code integration uses. A bank also listed in `additional_banks` stays writable. |
@@ -258,6 +258,14 @@ A bank's missions, dispositions, mental models and directives come from a [bank 
 #### Multiple banks
 
 The primary bank is chosen in this order: a `chats` entry's `bank_id`, then a `.hindsight/config.toml` in a trusted repository, then `bank_id_template`, then `HINDSIGHT_BANK_ID` or `bank_id`. Writes go to the primary, then `bank_id` when `mirror_to_own_bank` is on, then each `additional_banks` entry. Recall searches the same banks and then each `recall_additional_banks` entry, all at once, each with the configured budget and `recall_max_tokens` (or an even share of it when `recall_max_tokens_mode` is `split`); results are merged in that order and deduplicated by text. Reflect uses the primary bank only.
+
+Set `bank_id_template` to `hermes-{conversation}` for one bank per stable gateway session key. An API
+client can keep its `X-Hermes-Session-Key` while opening a new transcript with a different
+`X-Hermes-Session-Id`. The bank stays the same and the new transcript gets its own document. The
+placeholder is the first 32 hexadecimal characters of SHA-256 over `conversation:` plus the key,
+or `session:` plus the transcript ID when Hermes supplies no gateway key. For bank-level isolation,
+use the template with a profile-specific prefix and keep chat overrides, trusted repository
+overrides, mirrors, and additional banks empty.
 
 The three list settings take a JSON list or comma-separated text; use the JSON form for a value that contains a comma.
 
@@ -433,6 +441,7 @@ the sessions API, or the checkpoint before Hermes compresses a conversation):
 | `retain_every_n_turns` | `1` | Retain every N turns (1 = every turn) |
 | `retain_context` | `conversation between Hermes Agent and the User` | Context label for retained memories. A sentence saying that what a tool fetched belongs to its source, not to the User or the agent, is always added after it |
 | `retain_tags` | — | Default tags applied to retained memories; merged with per-call tool tags. JSON list or comma-separated text. Accepts the tag placeholders. |
+| `tags_by_hermes_session_key` | `false` | In a shared bank, add the gateway session key to retained memory and require it alongside configured filters in recall and reflect. With a key, observations default to that tag's scope. Use a dedicated namespace for session keys so they cannot match ordinary tags. Use a `{conversation}` bank for bank-level isolation, including pages and session context. |
 | `observation_scopes` | `shared` | How observations are grouped by tag during consolidation: `shared` (one scope for the whole bank, so observations merge across sessions; the `session:`/`parent:` tags stay on the facts for filtering), `combined` (one scope per exact tag set, which here means one per session), `per_tag` (one pass per tag), `all_combinations` (every tag subset, expensive), or a JSON list of tag lists for custom scopes (e.g. `[["user:alice"], ["project-x"]]`). |
 | `retain_source` | — | Opt-in `metadata.source` attached to retained memories (identifies the storing client, e.g. `hermes`). Empty by default — no attribution tag ships unless you set it. |
 | `retain_strategy` | — | Named retain strategy sent with every stored item (`HINDSIGHT_RETAIN_STRATEGY`). The bank must define it under `retain_strategies`; an unknown name is ignored by the server. Empty lets the bank decide. |

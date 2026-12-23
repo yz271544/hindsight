@@ -11,6 +11,7 @@ import string
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, List
 
@@ -296,8 +297,16 @@ def _sanitize_bank_segment(value: str) -> str:
     return re.sub(r"[^\w-]+", "-", str(value)).strip("-_") if value else ""
 
 
+def _conversation_bank_segment(session_id: str, gateway_session_key: str) -> str:
+    """Keep stable gateway keys separate from session-only identities and preserve punctuation."""
+    if not (gateway_session_key or session_id):
+        raise ValueError("A conversation bank requires a gateway session key or session ID")
+    identity = f"conversation:{gateway_session_key}" if gateway_session_key else f"session:{session_id}"
+    return sha256(identity.encode("utf-8")).hexdigest()[:32]
+
+
 def _resolve_bank_id_template(template: str, fallback: str, **placeholders: str) -> str:
-    """Render a bank_id template ({profile}, {workspace}, {project}, {platform}, {user}, {session}, {chat}, {thread}),
+    """Render a bank_id template,
     sanitizing each placeholder; the ``-``/``_`` runs empty placeholders leave are
     collapsed (``hermes-{user}`` -> ``hermes``). Empty/invalid template -> *fallback*."""
     if not template:

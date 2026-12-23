@@ -50,6 +50,14 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             key="bank_id", label="Bank ID", kind=KIND_TEXT, default="hermes", aliases=("bankId",), inline=True
         ),
         ProviderField(
+            key="tags_by_hermes_session_key",
+            label="Scope memory by session key",
+            kind=KIND_BOOL,
+            default=False,
+            inline=True,
+            description="Tag retains with the gateway session key and require it on recall and reflect.",
+        ),
+        ProviderField(
             key="mirror_to_own_bank",
             label="Mirror to own bank",
             kind=KIND_BOOL,

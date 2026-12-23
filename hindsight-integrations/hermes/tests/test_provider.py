@@ -471,6 +471,29 @@ def test_session_switch_follows_a_session_bank_template(provider):
     assert [call["bank_id"] for call in fake.retains] == ["hermes-session-1", "hermes-session-2"]
 
 
+@pytest.mark.parametrize(
+    ("key", "banks"),
+    [
+        ("customer:a", ["11e8e02d416e30e6680aaebdade7a89e"] * 2),
+        ("customer/a", ["80f55fcbd825c44372233ba1f2394648"] * 2),
+        ("", ["ab81ced6142669be10cf90fcdfedffe8", "1f96a42084a74f9cea62d27a941048ba"]),
+    ],
+)
+def test_conversation_bank_keeps_key_scope_and_rotates_transcript_documents(provider, key, banks):
+    instance, fake = provider({"bank_id_template": "hermes-{conversation}"}, gateway_session_key=key)
+    for index, session_id in enumerate(("session-1", "session-2")):
+        if index:
+            instance.on_session_switch(session_id)
+        instance.sync_turn("hello", "hi")
+        instance.handle_tool_call("hindsight_recall", {"query": "q"})
+    instance.shutdown()
+
+    expected_banks = [f"hermes-{bank}" for bank in banks]
+    assert [call["bank_id"] for call in fake.retains] == expected_banks
+    assert [call["bank_id"] for call in fake.recalls] == expected_banks
+    assert [call["document_id"] for call in fake.retains] == ["session-1", "session-2"]
+
+
 def test_a_session_named_as_its_own_parent_gets_no_parent_tag(provider):
     """#5422: in-place compaction reports the session as its own parent; tagging it would
     flip the document's tag set and re-consolidate it from scratch."""
@@ -1172,6 +1195,35 @@ def test_reflect_without_reflect_tags_uses_the_whole_bank(provider):
     instance, fake = provider({"recall_tags": "team"}, client=FakeClient(reflect_text="synthesis"))
     instance.handle_tool_call("hindsight_reflect", {"query": "q"})
     assert "tags" not in fake.reflects[0]
+
+
+def test_gateway_key_scopes_shared_bank_retain_recall_and_reflect(provider):
+    instance, fake = provider(
+        {
+            "bank_id": "team",
+            "tags_by_hermes_session_key": True,
+            "retain_tags": "team",
+            "recall_tags": "team, project",
+            "recall_exclude_tags": "archive",
+            "reflect_tags": "project",
+        },
+        gateway_session_key="channel:a",
+    )
+    instance.sync_turn("hello", "hi")
+    instance.handle_tool_call("hindsight_recall", {"query": "q"})
+    instance.handle_tool_call("hindsight_reflect", {"query": "q"})
+    instance.shutdown()
+
+    scope = {"tags": ["channel:a"], "match": "all_strict"}
+    assert _retain_item(fake)["tags"] == ["team", "channel:a", "session:session-1"]
+    assert _retain_item(fake)["observation_scopes"] == [["channel:a"]]
+    assert fake.recalls[0]["tag_groups"] == [
+        {"tags": ["team", "project"], "match": "any"},
+        {"not": {"tags": ["archive"], "match": "any_strict"}},
+        scope,
+    ]
+    assert fake.reflects[0]["tag_groups"] == [{"tags": ["project"], "match": "any"}, scope]
+    assert "tags" not in fake.recalls[0] and "tags" not in fake.reflects[0]
 
 
 def test_observations_default_to_shared_scope(provider):

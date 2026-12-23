@@ -79,6 +79,7 @@ from .settings import (
     ChatScope,
     ResolvedConfig,
     _compile_line_patterns,
+    _conversation_bank_segment,
     _daemon_llm_provider,
     _discover_cwd_bank_id,
     _fill_tag_templates,
@@ -917,6 +918,7 @@ _DAEMON_ENV_SETTINGS = ("llm_provider", "llm_api_key", "llmApiKey", "llm_model",
 
 # initialize() kwargs copied verbatim (str, stripped) onto ``self._<name>``.
 _SESSION_KWARGS = (
+    "gateway_session_key",
     "platform",
     "user_id",
     "user_name",
@@ -1040,6 +1042,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._atexit_registered = False
         self._retain_tags: List[str] = []
         self._tags: list[str] | None = None
+        self._session_scope_tags: list[str] = []
         self._observation_scopes: Any = None
         # Live session mode (see _apply_retain_policy); set here so a disabled provider reads it too.
         self._sessions_api, self._thoughts, self._retain_tool_outputs = False, False, False
@@ -1242,7 +1245,7 @@ class HindsightMemoryProvider(MemoryProvider):
             },
             {
                 "key": "bank_id_template",
-                "description": "Optional template to derive bank_id dynamically. Placeholders: {profile}, {workspace}, {project}, {platform}, {user}, {session}. {project} is the git repository name (shared across worktrees, empty outside a repository). Example: hermes-{project}",
+                "description": "Optional template to derive bank_id dynamically. Placeholders: {profile}, {workspace}, {project}, {platform}, {user}, {session}, {chat}, {thread}, {conversation}. Example: hermes-{conversation} keeps one bank per stable gateway session key, with a transcript ID fallback.",
                 "default": "",
             },
             {
@@ -1272,6 +1275,11 @@ class HindsightMemoryProvider(MemoryProvider):
                 "key": "retain_tags",
                 "description": "Default tags applied to retained memories (comma-separated)",
                 "default": "",
+            },
+            {
+                "key": "tags_by_hermes_session_key",
+                "description": "Tag retains with the gateway session key and require it on recall and reflect",
+                "default": False,
             },
             {
                 "key": "observation_scopes",
@@ -2230,6 +2238,9 @@ class HindsightMemoryProvider(MemoryProvider):
         return ordered
 
     def _resolve_template_bank(self) -> str:
+        conversation = ""
+        if "conversation" in _template_fields(self._bank_id_template):
+            conversation = _conversation_bank_segment(self._session_id, self._gateway_session_key)
         return _resolve_bank_id_template(
             self._bank_id_template,
             fallback=self._static_bank_id,
@@ -2239,6 +2250,7 @@ class HindsightMemoryProvider(MemoryProvider):
             platform=self._platform,
             user=self._user_id,
             session=self._session_id,
+            conversation=conversation,
             chat=self._chat_id,
             thread=self._thread_id,
         )
@@ -2334,10 +2346,16 @@ class HindsightMemoryProvider(MemoryProvider):
             # a raw read here handed a multiplexed secondary the DEFAULT profile's retain shaping back.
             return cfg.get(key) or _scoped_setting(env_var, default)
 
-        self._retain_tags = self._tag_setting(_cfg_or_env("retain_tags", "HINDSIGHT_RETAIN_TAGS"))
+        self._session_scope_tags = (
+            [self._gateway_session_key] if self._gateway_session_key and cfg.get("tags_by_hermes_session_key") else []
+        )
+        configured_tags = self._tag_setting(_cfg_or_env("retain_tags", "HINDSIGHT_RETAIN_TAGS"))
+        self._retain_tags = list(dict.fromkeys(configured_tags + self._session_scope_tags))
         self._tags = self._retain_tags or None
         self._observation_scopes = _normalize_observation_scopes(
-            _cfg_or_env("observation_scopes", "HINDSIGHT_RETAIN_OBSERVATION_SCOPES", _DEFAULT_OBSERVATION_SCOPES)
+            _cfg_or_env("observation_scopes", "HINDSIGHT_RETAIN_OBSERVATION_SCOPES")
+            or self._session_scope_tags
+            or _DEFAULT_OBSERVATION_SCOPES
         )
         self._retain_source = str(
             _cfg_or_env("retain_source", "HINDSIGHT_RETAIN_SOURCE", _DEFAULT_RETAIN_SOURCE)
@@ -2610,16 +2628,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._recall_split_tokens:
             max_tokens = max(1, max_tokens // len(bank_ids))
         kwargs: dict = {"query": query, "budget": self._budget, "max_tokens": max_tokens}
-        if self._recall_exclude_tags:
-            # The server takes tags or tag_groups, not both, and ANDs top-level groups: the include
-            # filter moves into the groups. any_strict in the NOT skips only memories that carry an
-            # excluded tag, so untagged history stays recallable (#5375).
-            groups: list = [{"not": {"tags": self._recall_exclude_tags, "match": "any_strict"}}]
-            if self._recall_tags:
-                groups.insert(0, {"tags": self._recall_tags, "match": self._recall_tags_match})
-            kwargs["tag_groups"] = groups
-        elif self._recall_tags:
-            kwargs.update(tags=self._recall_tags, tags_match=self._recall_tags_match)
+        kwargs.update(self._memory_tag_filter(self._recall_tags, self._recall_tags_match, self._recall_exclude_tags))
         if self._recall_types:
             kwargs["types"] = self._recall_types
         if self._recall_min_scores:
@@ -2670,10 +2679,25 @@ class HindsightMemoryProvider(MemoryProvider):
             seen.update(text for r in kept if (text := getattr(r, "text", None)))
         return results
 
+    def _memory_tag_filter(self, tags: list[str] | None, match: str, exclude: list[str] | None = None) -> dict:
+        if not self._session_scope_tags and not exclude:
+            return {"tags": tags, "tags_match": match} if tags else {}
+        if not tags and not exclude:
+            return {"tags": self._session_scope_tags, "tags_match": "all_strict"}
+        # Hindsight ANDs top-level groups. Keep the configured match mode independent
+        # of the strict session scope and the exclusion of tagged memories (#5375).
+        groups = []
+        if tags:
+            groups.append({"tags": tags, "match": match})
+        if exclude:
+            groups.append({"not": {"tags": exclude, "match": "any_strict"}})
+        if self._session_scope_tags:
+            groups.append({"tags": self._session_scope_tags, "match": "all_strict"})
+        return {"tag_groups": groups}
+
     def _reflect(self, query: str) -> str | None:
         kwargs: Dict[str, Any] = {"bank_id": self._bank_id, "query": query, "budget": self._reflect_budget}
-        if self._reflect_tags:
-            kwargs.update(tags=self._reflect_tags, tags_match=self._reflect_tags_match)
+        kwargs.update(self._memory_tag_filter(self._reflect_tags, self._reflect_tags_match))
         try:
             resp = self._run_hindsight_operation(lambda client: client.areflect(**kwargs))
         except Exception as exc:
@@ -3489,8 +3513,8 @@ class HindsightMemoryProvider(MemoryProvider):
         if parent_session_id:
             self._parent_session_id = str(parent_session_id).strip()
         self._session_id, self._document_id = new_id, _mint_document_id(new_id)
-        # A {session} bank template names a bank per session: follow the switch.
-        if self._bank_source == "template" and "session" in _template_fields(self._bank_id_template):
+        # {conversation} also follows the session when the caller has no stable key.
+        if self._bank_source == "template" and {"session", "conversation"} & _template_fields(self._bank_id_template):
             self._bank_id = self._resolve_template_bank()
             self._write_bank_ids = self._build_write_bank_ids()
         self._session_turns = []
